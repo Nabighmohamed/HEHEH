@@ -1,0 +1,118 @@
+# WinRD check. Run it in PowerShell opened as administrator:  Get-Clipboard -Raw | iex
+# Part 1 only reads, and saves copies to Downloads\winrd-evidence. Part 2 asks before cutting WinRD off.
+# It deletes nothing and sends nothing.
+& {
+$ErrorActionPreference = 'Stop'
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Write-Host 'STOP: open PowerShell as administrator, then run this again.' -ForegroundColor Red; return }
+$out = Join-Path $env:USERPROFILE 'Downloads\winrd-evidence'
+New-Item -ItemType Directory -Path $out -Force | Out-Null
+$report = Join-Path $out "evidence-$(Get-Date -Format yyyyMMdd-HHmmss).txt"
+$inst = 'C:\Program Files\WinRD Host'; $data = 'C:\ProgramData\WinRD'
+$bad = 'winrd|sunshine|psadt|LANRemoteManager|LRMInternet'
+$since = [datetime]'2026-12-20'
+$screen = New-Object System.Collections.ArrayList
+try { $w = [math]::Max(80, [Console]::WindowWidth - 2); $h = [math]::Max(20, [Console]::WindowHeight - 4) } catch { $w = 110; $h = 28 }
+Set-Content $report -Encoding UTF8 "WINRD CHECK $(Get-Date -Format o)"
+function Stamp($d) { if ($d) { ([datetime]$d).ToString('MM-dd HH:mm:ss') } else { '-' } }
+function Section($name, [scriptblock]$body, [switch]$FileOnly, [int]$Max = 24) {
+  Write-Host "  reading: $name"
+  try { $t = @((& $body | Out-String -Width 400) -split "`r?`n" | ForEach-Object { $_.TrimEnd() } | Where-Object { $_ }); if (-not $t.Count) { $t = @('(nothing found)') } }
+  catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $t = @('(no matching events)') } else { $t = @("COULD NOT CHECK: $($_.Exception.Message)") } }
+  Add-Content $report -Encoding UTF8 (@('', "=== $name ===") + $t)
+  if (-not $FileOnly) {
+    [void]$screen.Add("=== $name ===")
+    $t | Select-Object -First $Max | ForEach-Object { if ($_.Length -gt $w * 2) { [void]$screen.Add($_.Substring(0, $w * 2 - 3) + '...') } else { [void]$screen.Add($_) } }
+    if ($t.Count -gt $Max) { [void]$screen.Add("... $($t.Count - $Max) more lines in the saved file") }
+  }
+}
+function Show-Pages {
+  $pages = @(); $cur = @(); $used = 0
+  foreach ($l in $screen) { $need = [math]::Max(1, [math]::Ceiling($l.Length / $w)); if ($used + $need -gt $h -and $cur.Count) { $pages += ,$cur; $cur = @(); $used = 0 }; $cur += $l; $used += $need }
+  if ($cur.Count) { $pages += ,$cur }
+  for ($i = 0; $i -lt $pages.Count; $i++) {
+    try { Clear-Host } catch {}
+    Write-Host "PAGE $($i + 1) of $($pages.Count)" -ForegroundColor Yellow
+    foreach ($l in $pages[$i]) { if ($l -like '===*') { Write-Host $l -ForegroundColor Cyan } else { Write-Host $l } }
+    [void](Read-Host 'Take a photo, then press Enter')
+  }
+  $screen.Clear()
+}
+
+Section '1. IS IT RUNNING NOW, AND BYTES HANDLED SINCE IT STARTED' {
+  $all = Get-CimInstance Win32_Process; $ids = @($all | Where-Object { "$($_.Name) $($_.ExecutablePath)" -match $bad } | ForEach-Object ProcessId)
+  do { $n = $ids.Count; $ids = @($ids + ($all | Where-Object { $_.ParentProcessId -in $ids } | ForEach-Object ProcessId) | Select-Object -Unique) } while ($ids.Count -ne $n)
+  $all | Where-Object { $_.ProcessId -in $ids } | ForEach-Object { "$($_.Name) pid $($_.ProcessId) parent $($_.ParentProcessId) started $(Stamp $_.CreationDate) | read $($_.ReadTransferCount) write $($_.WriteTransferCount) other $($_.OtherTransferCount)" }
+}
+Section '2. CONNECTIONS OF THOSE PROGRAMS' {
+  Get-NetTCPConnection | Where-Object { $_.State -ne 'Bound' } | ForEach-Object { $p = (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).Name
+    if ($p -match $bad -or $_.LocalPort -in 47984,47989,47990,47991,48010,48020) { "$p $($_.State) local $($_.LocalAddress):$($_.LocalPort) -> remote $($_.RemoteAddress):$($_.RemotePort) since $(Stamp $_.CreationTime)" } }
+}
+Section '3. ITS SERVER IN THE DNS CACHE' { Get-DnsClientCache | Where-Object { $_.Entry -match 'psadt|winrd' } | ForEach-Object { "$($_.Entry) -> $($_.Data)" } }
+Section '4. DATA SENT AND RECEIVED PER APP SINCE DEC 20 (Windows records)' {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  [void][Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime]
+  [void][Windows.Networking.Connectivity.AttributedNetworkUsage, Windows.Networking.Connectivity, ContentType = WindowsRuntime]
+  $as = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+  $as = $as.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Networking.Connectivity.AttributedNetworkUsage]])
+  $st = New-Object Windows.Networking.Connectivity.NetworkUsageStates
+  foreach ($p in [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()) {
+    $k = $as.Invoke($null, @($p.GetAttributedNetworkUsageAsync([DateTimeOffset]$since, [DateTimeOffset]::Now, $st)))
+    if (-not $k.Wait(20000)) { 'timed out'; continue }
+    $r = @($k.Result); if (-not $r.Count) { continue }
+    "Network profile with $($r.Count) apps recorded"
+    $hit = @($r | Where-Object { "$($_.AttributionName) $($_.AttributionId)" -match $bad })
+    if (-not $hit.Count) { 'WinRD has no line of its own here (it may be counted under System)' }
+    $hit | ForEach-Object { "WINRD >> $($_.AttributionName) $($_.AttributionId) sent $([math]::Round($_.BytesSent/1MB,2)) MB received $([math]::Round($_.BytesReceived/1MB,2)) MB" }
+    $r | Sort-Object BytesSent -Descending | Select-Object -First 10 | ForEach-Object { "top sender: $($_.AttributionName) sent $([math]::Round($_.BytesSent/1MB,2)) MB received $([math]::Round($_.BytesReceived/1MB,2)) MB" }
+  }
+}
+Section '5. SERVICE AND AUTOSTART TASKS' {
+  Get-CimInstance Win32_Service | Where-Object { "$($_.Name) $($_.PathName)" -match $bad } | ForEach-Object { "SERVICE $($_.Name) $($_.State) $($_.StartMode) as $($_.StartName)" }
+  Get-ScheduledTask | Where-Object { "$($_.TaskName) $($_.Actions.Execute) $($_.Actions.Arguments)" -match $bad } | ForEach-Object { $i = $_ | Get-ScheduledTaskInfo; "TASK $($_.TaskName) $($_.State) as $($_.Principal.UserId) last run $(Stamp $i.LastRunTime) result $($i.LastTaskResult)" }
+}
+Section '6. POSSIBLE REMOTE COMMAND SESSIONS (PowerShell started the way WinRD starts it)' {
+  $e = Get-WinEvent -FilterHashtable @{LogName='Windows PowerShell';Id=400;StartTime=$since}
+  "PowerShell starts recorded since Dec 20: $(@($e).Count)"
+  $m = @($e | Where-Object { $_.Message -match 'HostApplication=[^\r\n]*-NoLogo[^\r\n]*-NoExit' })
+  "Matching WinRD's style: $($m.Count)"; $m | Select-Object -First 12 | ForEach-Object { "$(Stamp $_.TimeCreated) " + ([regex]::Match($_.Message, 'HostApplication=([^\r\n]*)').Groups[1].Value) }
+}
+Section '7. CAMERA AND MICROPHONE USE BY DESKTOP PROGRAMS' {
+  foreach ($c in 'webcam', 'microphone') { foreach ($hive in @('HKEY_LOCAL_MACHINE') + @(Get-ChildItem Registry::HKEY_USERS | Where-Object { $_.Name -notmatch '_Classes$' } | ForEach-Object Name)) {
+    Get-ChildItem "Registry::$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$c\NonPackaged" -ErrorAction SilentlyContinue | ForEach-Object { $v = $_.GetValue('LastUsedTimeStart'); if ($v) { "$c $(Stamp ([datetime]::FromFileTime($v))) $($_.PSChildName -replace '#','\')" } } } }
+}
+Section '8. WHEN IT ARRIVED (file creation)' -Max 16 { Get-ChildItem $inst, $data -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\assets\\' } | Sort-Object CreationTime | ForEach-Object { "$(Stamp $_.CreationTime) $($_.Length) $($_.FullName -replace 'C:\\Program Files\\','' -replace 'C:\\ProgramData\\','DATA\')" } }
+Section '9. REGISTRY AND ORDERS FROM ITS OPERATOR' {
+  $r = Get-ItemProperty 'HKLM:\SOFTWARE\WinRD\Host' -ErrorAction SilentlyContinue; if ($r) { $r.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { "$($_.Name) = $($_.Value)" } }
+  $f = @(Get-ChildItem "$data\management" -Recurse -File -ErrorAction SilentlyContinue); "Operator uninstall orders on file: $($f.Count)"; $f | ForEach-Object { $_.Name; Get-Content $_.FullName -TotalCount 8 }
+}
+Section '10. SERVICES INSTALLED SINCE DEC 20' -Max 20 { Get-WinEvent -FilterHashtable @{LogName='System';Id=7045;StartTime=$since} | Sort-Object TimeCreated | ForEach-Object { "$(Stamp $_.TimeCreated) $($_.Properties[0].Value) | $($_.Properties[1].Value)" } }
+Section '11. PROGRAMS FIRST AND LAST RUN' -Max 26 { Get-ChildItem C:\Windows\Prefetch\*.pf | Where-Object { $_.Name -match 'WINRD|SUNSHINE|SETUP|INSTALL|MSHTA|WSCRIPT|CSCRIPT|CURL|UNINS|ANYDESK|TEAMVIEWER|RUSTDESK|ACTIVAT|KMS' } | Sort-Object CreationTime | ForEach-Object { "first $(Stamp $_.CreationTime) last $(Stamp $_.LastWriteTime) $($_.BaseName)" } }
+Section '12. OTHER AUTOSTART ITEMS' -Max 34 {
+  Get-CimInstance Win32_StartupCommand | ForEach-Object { "STARTUP $($_.Name) | $($_.Command)" }
+  Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' } | ForEach-Object { "TASK $($_.TaskName) [$($_.State)] $($_.Actions.Execute) $($_.Actions.Arguments)" }
+  Get-CimInstance Win32_Service | Where-Object { $_.PathName -and $_.PathName -notmatch '(?i)\\windows\\|\\Microsoft\\|Windows Defender' } | ForEach-Object { "SERVICE $($_.Name) [$($_.State)] $($_.PathName)" }
+  Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction SilentlyContinue | ForEach-Object { "WMI $($_.Name) $($_.CommandLineTemplate)" }
+}
+Section '13. DEFENDER DETECTIONS' -Max 10 { Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,1117} | ForEach-Object { "$(Stamp $_.TimeCreated) " + ($_.Message -replace '\s+', ' ') } }
+Section '14. CERTIFICATES IT MADE TRUSTED' { Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher, Cert:\LocalMachine\My | Where-Object { $_.Subject -match 'WinRD' } | ForEach-Object { "$($_.PSParentPath -replace '.*::','') $($_.Subject) from $(Stamp $_.NotBefore)" } }
+Section 'FILE ONLY: DEFENDER SETTINGS CHANGED' -FileOnly { Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=5007,5001;StartTime=$since} | ForEach-Object { "$(Stamp $_.TimeCreated) " + ($_.Message -replace '\s+', ' ') } }
+Section 'FILE ONLY: ALL POWERSHELL STARTS' -FileOnly { Get-WinEvent -FilterHashtable @{LogName='Windows PowerShell';Id=400;StartTime=$since} | ForEach-Object { "$(Stamp $_.TimeCreated) " + ([regex]::Match($_.Message, 'HostApplication=([^\r\n]*)').Groups[1].Value) } }
+Section 'FILE ONLY: PROGRAM HASHES' -FileOnly { Get-ChildItem $inst -Recurse -Filter *.exe | ForEach-Object { "$((Get-FileHash $_.FullName).Hash) $($_.FullName)" } }
+Section 'FILE ONLY: COPY OF WINDOWS NETWORK USAGE DATABASE' -FileOnly { $d = Join-Path $out "SRUDB-$(Get-Date -Format HHmmss).dat"; & esentutl.exe /y C:\Windows\System32\sru\SRUDB.dat /vss /d $d | Select-Object -Last 3; "Saved: $(Test-Path $d)" }
+Show-Pages
+
+Write-Host "Evidence saved in $out" -ForegroundColor Green
+Write-Host 'Cut WinRD off now? This stops it, disables its autostart and blocks it in the firewall. No file is deleted.' -ForegroundColor Yellow
+if ((Read-Host 'Type Y then Enter to cut it off, or N to leave it running') -match '^[yo]') {
+  Section 'CUT OFF' -Max 40 {
+    foreach ($e in Get-ChildItem $inst -Recurse -Filter *.exe) { foreach ($d in 'Outbound', 'Inbound') { try { New-NetFirewallRule -DisplayName "BLOCK $($e.Name) $d" -Group 'WinRD containment' -Direction $d -Action Block -Program $e.FullName -Profile Any | Out-Null; "blocked $d $($e.Name)" } catch { "FAILED to block $d $($e.Name)" } } }
+    foreach ($t in Get-ScheduledTask | Where-Object { "$($_.TaskName) $($_.Actions.Execute)" -match $bad }) { try { $t | Stop-ScheduledTask; $t | Disable-ScheduledTask | Out-Null; "disabled task $($t.TaskName)" } catch { "FAILED task $($t.TaskName)" } }
+    foreach ($s in Get-CimInstance Win32_Service | Where-Object { "$($_.Name) $($_.PathName)" -match $bad }) { try { Set-Service $s.Name -StartupType Disabled; Stop-Service $s.Name -Force; "disabled service $($s.Name)" } catch { "FAILED service $($s.Name)" } }
+    Get-Process | Where-Object { $_.Name -match 'winrd|sunshine' } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep 5; "WinRD programs still running: $(@(Get-Process | Where-Object { $_.Name -match 'winrd|sunshine' }).Count)"
+  }
+  Show-Pages
+}
+Write-Host 'Finished. Turn the Wi-Fi off on this PC now.' -ForegroundColor Green
+}
